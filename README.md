@@ -4,8 +4,9 @@ UndaSDR receives and demodulates the FM broadcast band, plays audio through ALSA
 
 The application is designed for Linux and supports RTL-SDR devices based on Realtek DVB-T chipsets, including compatible Astrometa dongles.
 
-<img width="1436" height="968" alt="Screenshot_20261127_221130" src="https://github.com/user-attachments/assets/5be90baa-f83e-4f61-8a80-bd76ee0662d7" />
-<img width="1436" height="968" alt="Screenshot_20261128_113804" src="https://github.com/user-attachments/assets/49cec3b1-6568-4dcc-bad0-00f8db49d9ef" />
+<img width="1210" height="873" alt="Screenshot_20261129_091355" src="https://github.com/user-attachments/assets/1b76a3ce-175d-4f12-87d2-3aa454ea2d4c" />
+<img width="1550" height="1005" alt="Screenshot_20261129_091249" src="https://github.com/user-attachments/assets/298f89eb-d83e-4732-b7e4-cdaee5818fde" />
+<img width="1284" height="893" alt="Screenshot_20261129_091708" src="https://github.com/user-attachments/assets/e999135d-09ba-4902-ac38-db8959b47b68" />
 
 ## Features
 
