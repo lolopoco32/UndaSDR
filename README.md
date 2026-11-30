@@ -4,31 +4,35 @@ UndaSDR receives and demodulates the FM broadcast band, plays audio through ALSA
 
 The application is designed for Linux and supports RTL-SDR devices based on Realtek DVB-T chipsets, including compatible Astrometa dongles.
 
-<img width="1210" height="873" alt="Screenshot_20261129_091355" src="https://github.com/user-attachments/assets/1b76a3ce-175d-4f12-87d2-3aa454ea2d4c" />
-<img width="1550" height="1005" alt="Screenshot_20261129_091249" src="https://github.com/user-attachments/assets/298f89eb-d83e-4732-b7e4-cdaee5818fde" />
-<img width="1284" height="893" alt="Screenshot_20261129_091708" src="https://github.com/user-attachments/assets/e999135d-09ba-4902-ac38-db8959b47b68" />
+<img width="1210" height="875" alt="Screenshot_20261201_001326" src="https://github.com/user-attachments/assets/841e7291-6692-41b9-8810-dbd5f9c23029" />
+<img width="1592" height="1087" alt="Screenshot_20261201_001429" src="https://github.com/user-attachments/assets/74935bb3-ded8-4fe3-8104-ee40a10f97d7" />
+<img width="1812" height="1052" alt="Screenshot_20261201_002058" src="https://github.com/user-attachments/assets/8ef15a4a-01a7-41b7-b2f1-5ca645d4a05c" />
 
 ## Features
 
 - **FM radio reception** across the 87.5–108.0 MHz broadcast band.
-- **Amateur / SDR mode** covering aviation AM (118–137 MHz) and ham radio bands (144–146 MHz VHF and 430–440 MHz UHF) with AM and NFM demodulation, expanded in the new script with MW/AM broadcast, shortwave, CB, marine VHF, PMR446, SRD 868, additional HF/VHF/UHF amateur bands, SSB (USB/LSB) support, per-band tuning steps, and recommended filter widths.
-- **Interactive band activity charts** with persistent markers, marker **HOLD**, marker navigation, and manual clearing.
+- **SDR mode** covering aviation AM (118–137 MHz) and ham radio bands (144–146 MHz VHF and 430–440 MHz UHF) with AM and NFM demodulation, expanded in the new script with MW/AM broadcast, shortwave, CB, marine VHF, PMR446, SRD 868, additional HF/VHF/UHF amateur bands, SSB (USB/LSB) support, per-band tuning steps, and recommended filter widths.
+- **Interactive band activity charts** with persistent markers, marker **HOLD**, marker navigation, and manual clearing. You can also add your own **manual markers** with a right-click on the waterfall or spectrum: they are shown in brown, remembered per band, saved between sessions, included in marker navigation, and removed by right-clicking them again or with the clear button.
 - **Continuous band scanning** for aviation and ham frequencies.
-- **Squelch control** to filter out background noise when listening to aviation or ham signals.
+- **Smart squelch control** to filter out background noise when listening to aviation or ham signals. It uses hysteresis and a half-second hang time, so short pauses between words don't chop the speech and weak signals don't flutter. It also opens quickly on a clear signal, so word beginnings are less likely to be lost, and it fades in and out instead of clicking.
 - **Packet and data message decoding** displayed in a dedicated message card panel, expanded with DTMF tone sequence detection and background channel monitoring around the tuned frequency.
 - **Automatic station scanning** with an adjustable signal-detection threshold.
 - **Favorite station list** with custom station names for Radio FM
 - **Quick tuning** using the frequency scale, frequency entry, tuning buttons, or saved stations.
 - **RDS decoding** for station name (PS), radio text (RT), program identification (PI), and program type (PTY).
 - **Audio controls**, including volume, mute, and tuner gain selection, plus optional locking for filter width or audio output.
-- **Audio recording** to WAV, FLAC, MP3, or AAC/M4A via ffmpeg.
+- **Audio Boost** *(SDR mode)*: an on/off button with a slider from 0% to 200% that amplifies the sound beyond the volume setting. At 100% the sound is doubled, at 200% tripled. The slider can be adjusted even while Boost is off.
+- **Noise Reduction (NR)** *(SDR mode)*: an on/off button with a strength slider that cleans up background hiss. It adapts to AM, NFM, and SSB, and is designed to avoid the "watery" artifacts of simple noise reducers. It keeps learning the background noise even while the squelch is closed.
+- **Voice filter** *(SDR mode)*: an on/off button with an adjustable upper limit (2.0–4.0 kHz). It cuts low rumble and sub-audible repeater tones (CTCSS) below about 300 Hz, plus hiss above the chosen limit, for clearer speech on AM, NFM, and SSB.
+- **Audio recording** to WAV, FLAC, MP3, or AAC/M4A via ffmpeg. In SDR mode, the **"Record as you hear"** option records exactly what you hear, with volume, boost, noise reduction, and voice filter applied as adjusted. When it is off, the demodulated sound is recorded with squelch applied, as before.
+- **Optional tooltip hiding**: the "Hide tips" checkbox turns off all mouse-over explanations, in both SDR and FM modes.
 - **ALSA/PipeWire playback** through `aplay`.
 - **Automatic DVB driver management**: the application temporarily detaches the kernel DVB driver while using the dongle as an SDR and attempts to reattach it when the radio stops.
 - **TV tuner recovery** after radio use, so compatible TV applications can use the dongle again.
-- **Automatic configuration saving**, including stations, frequency, volume, gain, language, recording preferences, and window geometry, plus per-band settings.
+- **Automatic configuration saving**, including stations, frequency, volume, gain, language, recording preferences, and window geometry, plus per-band settings, manual markers, and the Boost, Noise Reduction, and Voice filter settings.
 - **Multilingual interface**: Romanian, English, and Italian.
 - **Single-file application**: the program is currently distributed as one Python file.
-- **Switchable lower view with spectrum and waterfall** lets you toggle the lower area between decoded message cards and a live RF spectrum + waterfall display with zoom (including mouse wheel), color sensitivity, FPS control, peak hold, click-to-tune (with optional snapping to nearby peaks), and direct filter bandwidth dragging on the orange filter box.
+- **Switchable lower view with spectrum and waterfall** lets you toggle the lower area between decoded message cards and a live RF spectrum + waterfall display with zoom (including mouse wheel), color sensitivity, FPS control, peak hold, click-to-tune (with optional snapping to nearby peaks), direct filter bandwidth dragging on the orange filter box, and right-click to place manual markers on the frequency scale.
 - **Crystal frequency calibration (PPM)** adds a dedicated assistant to measure dongle frequency error using GSM bands or a known carrier and apply PPM correction automatically.
 - **Hardware range and HF notes** flags unsupported tuner frequency ranges and displays HF direct sampling / upconverter notes.
 
