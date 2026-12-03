@@ -2,7 +2,7 @@
 """
 Radio FM cu RTL-SDR (Realtek DVB-T / Astrometa) - GUI simplu.
 
-Funcții: căutare automată de posturi, listă memorată (butoane), nume + text RDS,
+Funcții: căutare automată de posturi, listă memorată (butoane), nume + text RDS, FM stereo (cu indicator Stereo / Mono / Dual-Mono), gain FM automat software + slider (separat de gain-ul SDR),
 mute, volum, ieșire audio PipeWire, start/stop, plus mod Aviație / Radioamatori
 cu două grafice scalabile, marcaje cu HOLD, decodare mesaje și panou carduri.
 
@@ -368,7 +368,11 @@ BW_PRESETS = {
 }
 BW_RANGE = {"fm": (60.0, 250.0), "am": (2.0, 40.0), "nfm": (4.0, 100.0), "ssb": (1.0, 6.0)}
 BW_DEFAULT = {"fm": 200.0, "am": 20.0, "nfm": 25.0, "ssb": 2.7}
-GAIN_VALUES = ["0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "49.6"]     # dB; „auto” = butonul Gain
+GAIN_VALUES = ["0", "5", "10", "15", "20", "25", "30", "35", "40", "45", "49.6"]     # dB; „auto” = butonul Gain (modul SDR)
+# Radio FM: slider peste pașii reali ai tunerului R820T (rtl_tcp ia oricum cel mai apropiat pas)
+GAIN_STEPS_FM = [0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7, 22.9, 25.4, 28.0, 29.7, 32.8,
+                 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4, 43.9, 44.5, 48.0, 49.6]
+FM_GAIN_DEFAULT = 28.0
 
 
 def bw_key(mode):
@@ -379,15 +383,133 @@ def bw_key(mode):
 CH_TAPS = 201                     # filtrul de canal (la MPX_RATE): tranziție ~4 kHz
 
 
-class FmDemod:
-    """Demodulator FM în bandă largă: IQ (SDR_RATE) -> MPX (MPX_RATE) -> audio mono (AUDIO_RATE).
+class StereoDecoder:
+    """Decodor FM stereo pe semnalul MPX (240 kHz): urmărește pilotul de 19 kHz, regenerează subpurtătoarea de 38 kHz
+    (faza ei decurge din cea a pilotului) și produce semnalele necesare matricei L/R.
+    • Pilotul: eșantioane MPX × e^(-j·2π·19k·t) -> filtru trece-jos + decimare la 12 kHz -> filtru îngust (±400 Hz);
+      faza lui (interpolată liniar înapoi la 240 kHz) dă faza purtătoarei de 38 kHz. Fără buclă Python pe eșantion.
+    • Calitatea pilotului: puterea din jurul lui față de zgomotul măsurat la 17 și 21 kHz (banda de gardă, goală în
+      emisiunile corecte). Cu pilot slab față de zgomot, canalul diferență (L-R) e atenuat treptat spre mono, ca să nu
+      se audă șuierat; cu semnal bun redarea e stereo plin.
+    • MPX-ul audio e întârziat cu `delay` eșantioane (≈5 ms), ca pilotul filtrat să corespundă exact eșantionului
+      căruia i se aplică; aceeași întârziere o au și L+R, și L-R, deci canalele rămân aliniate.
+    • `state`: "mono" | "stereo" | "dual" (pilot prezent, dar L și R practic identice = dual-mono).
     Filtrele se proiectează la primul reset(), ca importul să funcționeze și fără numpy."""
+
+    DEC = 20                              # 240 kHz -> 12 kHz
+    PILOT_MIN_AMP = 0.012                 # amplitudinea minimă a pilotului (jumătate din deviația lui, în unități MPX)
+    SNR_FULL_DB = 39.0                    # peste: stereo plin (≈ CNR 24 dB în canal)
+    SNR_ZERO_DB = 27.0                    # sub: mono (între cele două, trecere progresivă)
+    DUAL_ENTER_DB = -34.0                 # raport S/M sub care se declară dual-mono
+    DUAL_EXIT_DB = -27.0                  # și peste care se iese din dual-mono (histerezis)
+    SUB_GAIN = 1.045                      # discriminatorul (diferență de fază pe 1 eșantion) atenuează ~4% în jurul a 38 kHz
+
+    def __init__(self):
+        self._bB = None
+        self.reset()
+
+    def reset(self):
+        if self._bB is None:
+            self._nco = np.exp(-2j * np.pi * 19.0 * np.arange(240) / 240.0)      # 19 kHz la 240 kHz: perioadă de 240 eșantioane
+            self._off = np.exp(2j * np.pi * 2000.0 * np.arange(6) / (MPX_RATE / self.DEC))   # deplasare cu 2 kHz la 12 kHz
+            self._bB = _firwin_lp(193, 2800.0, MPX_RATE)
+            self._bC = _firwin_lp(121, 400.0, MPX_RATE / self.DEC)
+            self.delay = (len(self._bB) - 1) // 2 + self.DEC * ((len(self._bC) - 1) // 2) + self.DEC
+        self._n = 0                                           # indicele global al primului eșantion din blocul următor
+        self._dbuf = np.zeros(self.delay)
+        self._zB = np.zeros(len(self._bB) - 1, dtype=complex)
+        self._zC = [np.zeros(len(self._bC) - 1, dtype=complex) for _ in range(3)]      # pilot, 17 kHz, 21 kHz
+        self._tail_i = np.array([-60.0, -40.0, -20.0])
+        self._tail_z = np.zeros(3, dtype=complex)
+        self._w = 0.0                                         # câștigul curent al canalului diferență (0 = mono, 1 = stereo)
+        self._snr_db = -20.0                                  # raport pilot / zgomot, netezit
+        self._amp = 0.0
+        self._pm = 1e-9
+        self._ps = 1e-9
+        self._dual = False
+        self.state = "mono"
+
+    def front(self, mpx):
+        """MPX (L,) -> (MPX întârziat, MPX întârziat × purtătoarea de 38 kHz ×2, câștig w pe eșantion)."""
+        L = len(mpx)
+        n0, D = self._n, self.DEC
+        idx = n0 + np.arange(L)
+        bb = mpx * self._nco[idx % 240]
+        yB, self._zB = _fir_stream(self._bB, bb, self._zB)
+        start = (-n0) % D
+        dec = yB[start::D]
+        gidx = (n0 + start) + D * np.arange(len(dec))                                  # indicii globali ai eșantioanelor decimate
+        kk = (gidx // D) % 6
+        yP, self._zC[0] = _fir_stream(self._bC, dec, self._zC[0])
+        y17, self._zC[1] = _fir_stream(self._bC, dec * self._off[kk], self._zC[1])        # banda 17 kHz (−2 kHz față de pilot)
+        y21, self._zC[2] = _fir_stream(self._bC, dec * np.conj(self._off[kk]), self._zC[2])   # banda 21 kHz
+        if len(dec):
+            pp = float(np.mean(yP.real ** 2 + yP.imag ** 2))
+            pn = 0.5 * float(np.mean(y17.real ** 2 + y17.imag ** 2) + np.mean(y21.real ** 2 + y21.imag ** 2)) + 1e-12
+            amp = math.sqrt(max(pp - pn, 0.0))
+            snr = 10.0 * math.log10(max(pp - pn, 1e-12) / pn)
+            self._snr_db += 0.35 * (max(snr, -20.0) - self._snr_db)
+            self._amp += 0.35 * (amp - self._amp)
+        # faza pilotului la eșantioanele de ieșire (ieșirea n corespunde momentului de grilă n − DEC)
+        zi = np.concatenate((self._tail_i, gidx.astype(float)))
+        zz = np.concatenate((self._tail_z, yP))
+        ph = np.unwrap(np.angle(zz))
+        p = idx - float(D)
+        psi = np.interp(p, zi, ph)
+        t_true = (idx - self.delay) % 240
+        theta = 2.0 * np.pi * 19.0 * t_true / 240.0 + psi
+        carrier = -2.0 * self.SUB_GAIN * np.sin(2.0 * theta)                      # subpurtătoarea standard e în fază cu armonica a 2-a a pilotului
+        full = np.concatenate((self._dbuf, mpx))
+        dm = full[:L]
+        self._dbuf = full[L:]
+        if len(zz) >= 3:
+            self._tail_i, self._tail_z = zi[-3:], zz[-3:]
+        self._n = n0 + L
+        if self._amp >= self.PILOT_MIN_AMP:
+            tgt = (self._snr_db - self.SNR_ZERO_DB) / (self.SNR_FULL_DB - self.SNR_ZERO_DB)
+            tgt = min(1.0, max(0.0, tgt))
+        else:
+            tgt = 0.0
+        w = np.linspace(self._w, tgt, L + 1)[1:] if L else np.zeros(0)
+        self._w = tgt
+        return dm, dm * carrier, w
+
+    def update(self, m, s):
+        """Stare (mono / stereo / dual) din audio-ul L+R și L−R de după filtrare."""
+        pm = float(np.mean(m * m)) if len(m) else 0.0
+        ps = float(np.mean(s * s)) if len(s) else 0.0
+        if pm > 1e-4:                                          # judecăm doar cât se aude ceva
+            self._pm += 0.06 * (pm - self._pm)
+            self._ps += 0.06 * (ps - self._ps)
+        stereo = self._w > 0.5
+        if not stereo:
+            self._dual = False
+            self.state = "mono"
+            return
+        r = 10.0 * math.log10((self._ps + 1e-12) / (self._pm + 1e-12))
+        if self._dual:
+            self._dual = r < self.DUAL_EXIT_DB
+        else:
+            self._dual = r < self.DUAL_ENTER_DB
+        self.state = "dual" if self._dual else "stereo"
+
+
+class FmDemod:
+    """Demodulator FM în bandă largă: IQ (SDR_RATE) -> MPX (MPX_RATE) -> audio stereo/mono (AUDIO_RATE).
+    Audio-ul are formă (N, 2) cu decodor stereo activ, (N, 1) fără. Filtrele se proiectează la primul reset(), ca
+    importul să funcționeze și fără numpy."""
 
     def __init__(self):
         self._b1 = self._b2 = self._bde = None
         self.bw_hz = BW_DEFAULT["fm"] * 1e3
         self._bw_dirty = False
         self._deemph_a = math.exp(-1 / (DEEMPH * MPX_RATE))
+        self.stereo_on = True
+        self.stereo = StereoDecoder() if HAS_NUMPY else None
+
+    @property
+    def stereo_state(self):
+        return self.stereo.state if (self.stereo is not None and self.stereo_on) else "mono"
 
     def reset(self):
         if self._b1 is None:
@@ -399,7 +521,11 @@ class FmDemod:
         self._z1 = np.zeros(len(self._b1) - 1, dtype=complex)
         self._z2 = np.zeros(len(self._b2) - 1)
         self._zde = np.zeros(len(self._bde) - 1)
+        self._z2s = np.zeros(len(self._b2) - 1)
+        self._zdes = np.zeros(len(self._bde) - 1)
         self._prev = np.complex128(0)
+        if self.stereo is not None:
+            self.stereo.reset()
 
     def set_bw(self, bw_hz):
         """Se aplică la următorul bloc, de către firul de demodulare (un singur scriitor pe filtre)."""
@@ -418,10 +544,21 @@ class FmDemod:
         return np.angle(z[1:] * np.conj(z[:-1])) * (MPX_RATE / (2 * np.pi * 75e3))
 
     def audio(self, mpx):
-        """MPX -> audio mono float32 de formă (N, 1), cu de-emfază și filtrare de 15 kHz."""
-        d, self._zde = _fir_stream(self._bde, mpx, self._zde)
-        d, self._z2 = _fir_stream(self._b2, d, self._z2)
-        return (d[::DEC2] * 0.8).clip(-1, 1).astype(np.float32).reshape(-1, 1)
+        """MPX -> audio float32 de formă (N, 2) (stereo; mono = același semnal pe ambele canale) cu de-emfază și filtrare
+        de 15 kHz. Fără decodor stereo: (N, 1)."""
+        if self.stereo is None or not self.stereo_on:
+            d, self._zde = _fir_stream(self._bde, mpx, self._zde)
+            d, self._z2 = _fir_stream(self._b2, d, self._z2)
+            return (d[::DEC2] * 0.8).clip(-1, 1).astype(np.float32).reshape(-1, 1)
+        dm, sc, w = self.stereo.front(mpx)
+        m, self._zde = _fir_stream(self._bde, dm, self._zde)            # L+R
+        m, self._z2 = _fir_stream(self._b2, m, self._z2)
+        s, self._zdes = _fir_stream(self._bde, sc, self._zdes)          # L−R (aceeași de-emfază și același filtru: aceeași întârziere)
+        s, self._z2s = _fir_stream(self._b2, s, self._z2s)
+        m, s, w = m[::DEC2], s[::DEC2], w[::DEC2]
+        self.stereo.update(m, s)
+        sw = s * w
+        return (np.stack(((m + sw), (m - sw)), axis=1) * 0.8).clip(-1, 1).astype(np.float32)
 
 
 class SsbDemod:
@@ -2096,7 +2233,10 @@ def list_pipewire_sinks():
 
 
 def pcm_stereo(a, vol):
-    """Audio float32 (N, 1) -> octeți PCM S16_LE stereo (același semnal pe ambele canale)."""
+    """Audio float32 (N, 1) sau (N, 2) -> octeți PCM S16_LE stereo. Cu o coloană: același semnal pe ambele canale;
+    cu două (FM stereo): L și R separate."""
+    if a.shape[1] >= 2:
+        return (a[:, :2] * (vol * 32767)).clip(-32768, 32767).astype("<i2").tobytes()
     pcm = (a[:, 0] * (vol * 32767)).clip(-32768, 32767).astype("<i2")
     return np.repeat(pcm, 2).tobytes()
 
@@ -2556,6 +2696,157 @@ def run_ppm_calibration(eng, source, ref_mhz, p0, cancel, report):
 
 
 # ============================================================================
+class FmAutoGain:
+    """Gain automat pentru Radio FM (în locul AGC-ului hardware al tunerului, care nu urmărește calitatea recepției).
+    Pentru fiecare bloc primește două măsurători: zgomotul din MPX (banda 70–85 kHz, unde un post FM curat nu are
+    nimic: cu cât e mai mic, cu atât CNR-ul e mai bun) și proporția de eșantioane saturate ale convertorului (supraîncărcare).
+    • Căutare: pornește de la gain-ul ținut minte pentru post (sau de la cel curent), încearcă mai întâi mai puțin gain
+      (mai puțină intermodulație de la posturile vecine puternice), apoi mai mult, pe grila GRID; păstrează cel mai mic
+      gain al cărui zgomot nu e mai mare cu peste TOL_DB față de cel mai bun; gain-urile care saturează sunt penalizate.
+    • Veghe: gain-ul rămâne fix; dacă zgomotul urcă mult și persistent, sau apare saturație, căutarea se reia.
+    Logica e pură (fără rtl_tcp): `feed()` întoarce gain-ul de aplicat sau None."""
+
+    GRID = (0.0, 3.7, 8.7, 14.4, 19.7, 25.4, 29.7, 33.8, 38.6, 43.4, 49.6)     # pași reali ai tunerului R820T (≈5 dB)
+    START_DB = 29.7
+    SETTLE = 2                # blocuri ignorate după schimbarea gain-ului (coada rtl_tcp, stabilizarea tunerului)
+    MEAS = 4                  # blocuri mediate pentru o evaluare
+    TOL_DB = 0.5
+    CLIP_BAD = 0.002          # proporția de eșantioane saturate peste care gain-ul e considerat prea mare
+    CLIP_PENALTY = 25.0
+    MAX_EVALS = 9
+    DRIFT_DB = 4.0            # cu cât poate urca zgomotul față de referință înainte să reluăm căutarea
+    DRIFT_BLOCKS = 40         # ... timp de atâtea blocuri la rând (~2,7 s)
+    MIN_GAP_BLOCKS = 150      # distanța minimă dintre două căutări declanșate de zgomot (~10 s)
+
+    def __init__(self):
+        self.memory = {}
+        self.gain = self.START_DB
+        self.state = "hold"
+        self.key = None
+        self._gen = None
+        self._blk = 0
+        self._last_search = -10 ** 9
+        self._wait = 0
+        self._acc = []
+        self._ref = None
+        self._ema = 0.0
+        self._badn = 0
+        self._clipn = 0
+
+    @classmethod
+    def _nearest(cls, g):
+        return min(range(len(cls.GRID)), key=lambda i: abs(cls.GRID[i] - g))
+
+    def start(self, key, force=False):
+        """Post nou (sau reoptimizare cerută): întoarce gain-ul de aplicat imediat."""
+        self.key = key
+        if not force and key in self.memory:
+            self.gain = self.memory[key]
+            self.state = "hold"
+            self._gen = None
+            self._ref = None                      # referința se măsoară după stabilizare
+            self._wait, self._acc = self.SETTLE, []
+            self._badn = self._clipn = 0
+            return self.gain
+        return self._begin_search(self._nearest(self.gain))
+
+    def _begin_search(self, i0):
+        self.state = "search"
+        self._last_search = self._blk
+        self._gen = self._climb(i0)
+        self._acc = []
+        self._badn = self._clipn = 0
+        self.gain = next(self._gen)
+        self._wait = self.SETTLE
+        return self.gain
+
+    def _climb(self, i0):
+        n = len(self.GRID)
+        res = {}
+        evals = 0
+
+        def score(m):
+            return m[0] + (self.CLIP_PENALTY if m[1] > self.CLIP_BAD else 0.0)
+
+        m = yield self.GRID[i0]
+        res[i0] = score(m)
+        evals += 1
+        cur, best = i0, res[i0]
+        while cur > 0 and evals < self.MAX_EVALS:             # întâi mai puțin gain
+            m = yield self.GRID[cur - 1]
+            evals += 1
+            s = score(m)
+            res[cur - 1] = s
+            if s <= best + self.TOL_DB:
+                cur -= 1
+                best = min(best, s)
+            else:
+                break
+        if cur == i0:                                          # mai puțin n-a ieșit: încercăm mai mult
+            while cur < n - 1 and evals < self.MAX_EVALS:
+                m = yield self.GRID[cur + 1]
+                evals += 1
+                s = score(m)
+                res[cur + 1] = s
+                if s < best - self.TOL_DB:
+                    cur += 1
+                    best = s
+                else:
+                    break
+        self._ref = res[cur]
+        return cur
+
+    def _finish(self, i):
+        self.state = "hold"
+        self._gen = None
+        self.gain = self.GRID[i]
+        if self.key is not None:
+            self.memory[self.key] = self.gain
+            if len(self.memory) > 400:
+                self.memory.pop(next(iter(self.memory)))
+        self._ema = self._ref
+        self._wait, self._acc = 0, []
+        return self.gain
+
+    def feed(self, nz_db, clip):
+        self._blk += 1
+        if self.state == "search":
+            if self._wait > 0:
+                self._wait -= 1
+                return None
+            self._acc.append((nz_db, clip))
+            if len(self._acc) < self.MEAS:
+                return None
+            nzs = sorted(a[0] for a in self._acc)
+            m = (sum(nzs[:-1]) / (len(nzs) - 1), sum(a[1] for a in self._acc) / len(self._acc))   # fără cea mai mare valoare (clicuri)
+            self._acc = []
+            try:
+                self.gain = self._gen.send(m)
+            except StopIteration as stop:
+                return self._finish(stop.value)
+            self._wait = self.SETTLE
+            return self.gain
+        # --- veghe ---
+        if self._ref is None:                                  # referință după o potrivire din memorie
+            if self._wait > 0:
+                self._wait -= 1
+                return None
+            self._acc.append(nz_db)
+            if len(self._acc) >= self.MEAS:
+                v = sorted(self._acc)
+                self._ref = self._ema = sum(v[:-1]) / (len(v) - 1)
+                self._acc = []
+            return None
+        self._clipn = self._clipn + 1 if clip > self.CLIP_BAD else 0
+        if self._clipn >= 3:
+            return self._begin_search(max(0, self._nearest(self.gain) - 1))
+        self._ema += 0.2 * (nz_db - self._ema)
+        self._badn = self._badn + 1 if self._ema - self._ref > self.DRIFT_DB else 0
+        if self._badn >= self.DRIFT_BLOCKS and self._blk - self._last_search >= self.MIN_GAP_BLOCKS:
+            return self._begin_search(self._nearest(self.gain))
+        return None
+
+
 class Engine:
     def __init__(self):
         self.sdr = None
@@ -2597,6 +2888,15 @@ class Engine:
         self.ssb_demod = SsbDemod()
         self._tuner_type = 5
         self.hf_override = "auto"         # "auto" | "direct" | "native" | "off" (din configurare)
+        # gain: Radio FM („fm”) și modul SDR („sdr”) au fiecare reglajul lui; „auto” în FM = FmAutoGain (software)
+        self.gain_ctx = "fm"
+        self.autogain = FmAutoGain()
+        self._ag_soft = False             # gain-ul automat software e activ acum
+        self._ag_pending = None           # "tune" | "force": cerere preluată de firul de demodulare
+        self._ag_lock = threading.Lock()
+        self._ag_n = 0
+        self.auto_gain_db = None          # gain-ul ales de automat (pentru afișare)
+        self.auto_gain_searching = False
         self.hf_mode = None             # cum recepționează dongle-ul HF (detectat la deschidere)
         self.device_label = ""
         self.bw_khz = dict(BW_DEFAULT)  # lățimea benzii de recepție pe moduri (kHz)
@@ -2640,6 +2940,11 @@ class Engine:
     @property
     def running(self):
         return self.sdr is not None
+
+    @property
+    def stereo_state(self):
+        """Doar în modul FM (WFM): "stereo" | "mono" | "dual" (pilot prezent, dar L și R identice); altfel \"mono\"."""
+        return self.demod.stereo_state if self.demod_mode == "fm" else "mono"
 
     def effective_squelch_db(self):
         """Pragul folosit efectiv: cel automat (dacă e activ și măsurat) sau cel de pe slider."""
@@ -2771,7 +3076,12 @@ class Engine:
                 if self.ppm:
                     sdr.ppm = self.ppm
                 sdr.center_freq = self.freq * 1e6
-                sdr.gain = "auto" if gain == "auto" else float(gain)
+                self._ag_soft = (gain == "auto" and self.gain_ctx == "fm")
+                if self._ag_soft:
+                    sdr.gain = self.autogain.gain       # punct de plecare; căutarea începe la primul bloc
+                    self._ag_pending = "tune"
+                else:
+                    sdr.gain = "auto" if gain == "auto" else float(gain)
             except Exception:
                 sdr.close()
                 raise
@@ -2814,12 +3124,67 @@ class Engine:
             self.error = self.guard.last_error
 
     # --- comenzi ------------------------------------------------------------
-    def set_gain(self, g):
-        if self.sdr is not None:
-            try:
+    def set_gain(self, g, ctx=None):
+        """g: "auto" sau dB. `ctx` ("fm" | "sdr") = contextul de reglaj: în FM, „auto” înseamnă căutarea software
+        a celui mai bun gain; în SDR rămâne AGC-ul tunerului."""
+        if ctx is not None:
+            self.gain_ctx = ctx
+        self._ag_soft = (g == "auto" and self.gain_ctx == "fm")
+        if self.sdr is None:
+            return
+        if self._ag_soft:
+            self._ag_pending = "force"          # căutarea o face firul de demodulare
+            return
+        self.auto_gain_db = None
+        self.auto_gain_searching = False
+        try:
+            with self._ag_lock:
                 self.sdr.gain = "auto" if g == "auto" else float(g)
-            except Exception as e:
-                self.error = _L("err_gain", e)
+        except Exception as e:
+            self.error = _L("err_gain", e)
+
+    def _ag_apply(self, g):
+        """Aplică un gain ales de căutare (firul de demodulare). Blocurile rămase în coadă sunt de la gain-ul vechi."""
+        try:
+            while True:
+                self.raw_q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            with self._ag_lock:
+                if self._ag_soft and self.sdr is not None:
+                    self.sdr.gain = float(g)
+        except Exception as e:
+            self.error = _L("err_gain", e)
+
+    def _mpx_noise_db(self, d):
+        """Zgomotul din MPX în banda 70–85 kHz (liberă la un post FM curat): măsură a CNR-ului din canal."""
+        n = len(d)
+        if self._ag_n != n:
+            self._ag_win = np.hanning(n)
+            self._ag_wn = float(np.sum(self._ag_win ** 2))
+            f = np.fft.rfftfreq(n, 1.0 / MPX_RATE)
+            self._ag_band = (f >= 70e3) & (f <= 85e3)
+            self._ag_n = n
+        X = np.fft.rfft(d * self._ag_win)[self._ag_band]
+        return 10.0 * math.log10(float(np.mean(X.real ** 2 + X.imag ** 2)) / self._ag_wn + 1e-20)
+
+    def _ag_step(self, x, d):
+        """Un bloc de FM: căutare / veghe pentru gain-ul automat (firul de demodulare)."""
+        ag = self.autogain
+        pend, self._ag_pending = self._ag_pending, None
+        if pend:
+            key = round(self.freq, 2)
+            if pend == "force" or key != ag.key:
+                g = ag.start(key, force=(pend == "force"))
+                self._ag_apply(g)
+                self.auto_gain_db, self.auto_gain_searching = ag.gain, ag.state == "search"
+                return
+        clip = float(np.mean((np.abs(x.real) > 0.99) | (np.abs(x.imag) > 0.99)))
+        g = ag.feed(self._mpx_noise_db(d), clip)
+        if g is not None:
+            self._ag_apply(g)
+        self.auto_gain_db, self.auto_gain_searching = ag.gain, ag.state == "search"
 
     def set_ppm(self, ppm):
         self.ppm = int(ppm)
@@ -2850,6 +3215,8 @@ class Engine:
             return
         self._drain()
         self.skip = 4
+        if self._ag_soft and self._ag_pending is None:
+            self._ag_pending = "tune"           # post nou: gain ținut minte sau căutare nouă
         self.reset_ack.clear()
         self.need_reset = True
         self.reset_ack.wait(0.6)
@@ -3040,8 +3407,12 @@ class Engine:
 
     def _listen_block(self, x):
         if not self.audio_enabled:
-            if self.demod_mode == "fm" and self.rds_enabled and HAS_RDS_DEPS:
-                self.rds.feed(self.demod.discriminate(x))
+            if self.demod_mode == "fm" and (self.rds_enabled and HAS_RDS_DEPS or self._ag_soft):
+                d = self.demod.discriminate(x)
+                if self._ag_soft:
+                    self._ag_step(x, d)
+                if self.rds_enabled and HAS_RDS_DEPS:
+                    self.rds.feed(d)
             return
         try:
             gate = None
@@ -3060,6 +3431,8 @@ class Engine:
                     self.am_demod.raw = np.zeros_like(self.am_demod.raw)        # decodarea nu vede zgomotul de fond
             else:
                 d = self.demod.discriminate(x)
+                if self._ag_soft:
+                    self._ag_step(x, d)
                 if self.rds_enabled and HAS_RDS_DEPS:
                     self.rds.feed(d)
                 samples = self.demod.audio(d)
@@ -3091,11 +3464,11 @@ class Engine:
                     rec = self._rec
                     if rec is not None and not self.rec_exact:
                         rec.feed(pcm_stereo(a if gate is None else a * gate, 1.0))       # înregistrare la volum 100%, fără volum/mute
-                    if self.vf_on:                                  # filtrul de voce vine înaintea reducerii de zgomot
+                    if self.vf_on and a.shape[1] == 1:              # filtrul de voce vine înaintea reducerii de zgomot (doar mono: FM stereo nu-l folosește)
                         a = self._voice_filter(a)
                     elif self._vf_hist is not None:
                         self._vf_hist = None
-                    if self.nr_on and self.nr_strength > 0.0:      # înregistrarea (mai sus) rămâne fără reducere de zgomot
+                    if self.nr_on and self.nr_strength > 0.0 and a.shape[1] == 1:      # înregistrarea (mai sus) rămâne fără reducere de zgomot
                         self._nr_was_on = True
                         prof = {"am": "am", "usb": "ssb", "lsb": "ssb"}.get(self.demod_mode, "fm")   # fm / nfm / WFM -> "fm"
                         if prof != self._nr_prof:           # alt tip de zgomot: estimarea se reia de la zero
@@ -3196,6 +3569,30 @@ class Engine:
         return np.mean(self._scan_acc[:2], axis=0)
 
     def scan_band(self, thr_db, progress, cancel):
+        """Scanare FM. Cu gain automat software, pe durata scanării tunerul trece pe AGC-ul lui (gain mare și
+        uniform pe toată banda); după aceea revine la gain-ul ales pentru post."""
+        soft = self._ag_soft
+        if soft and self.sdr is not None:
+            self._ag_soft = False
+            try:
+                with self._ag_lock:
+                    self.sdr.gain = "auto"
+            except Exception:
+                pass
+        try:
+            return self._scan_band(thr_db, progress, cancel)
+        finally:
+            if soft:
+                self._ag_soft = True
+                if self.sdr is not None:
+                    try:
+                        with self._ag_lock:
+                            self.sdr.gain = self.autogain.gain
+                    except Exception:
+                        pass
+                self._ag_pending = "tune"
+
+    def _scan_band(self, thr_db, progress, cancel):
         self.stop_recording()                    # în timpul scanării nu se redă nimic
         freqs, excess = [], []
         n_win = int(math.ceil((BAND_END - BAND_START) / 1.0))
@@ -3350,6 +3747,9 @@ I18N = {
         "rec_saved": "Înregistrare salvată: {0}",
         "rec_error": "Eroare înregistrare: {0}",
         "rds": "RDS",
+        "st_stereo": "Stereo",
+        "st_mono": "Mono",
+        "st_dual": "Dual-Mono",
         "rds_off": "RDS: oprit",
         "volume": "Volum",
         "vf": "Voce",
@@ -3481,7 +3881,8 @@ I18N = {
         "tip_start": "Pornește recepția SDR și detașează\nautomat driverul DVB pentru TV.",
         "tip_stop": "Oprește recepția SDR și redă\ndongle-ul driverului TV.",
         "tip_add": "Adaugă manual un canal nou\nîn lista de posturi.",
-        "tip_gain": "Gain — clic: pornește / oprește gain-ul automat.\nApăsat (albastru) = automat; lista din dreapta e atunci inactivă.\nNeapăsat = alegi tu gain-ul manual, în dB.",
+        "tip_gain": "Gain — clic: pornește / oprește gain-ul automat.\nApăsat (albastru) = automat; reglajul din dreapta e atunci inactiv.\nNeapăsat = alegi tu gain-ul manual, în dB.\nRadio FM și modul SDR au fiecare reglajul lui.\nÎn Radio FM, automatul caută singur gain-ul cu cel mai puțin zgomot\npentru postul ascultat și îl ține minte; două clicuri pe buton îl pun să caute din nou.",
+        "tip_gain_fm": "Gain manual pentru Radio FM, în dB (pașii tunerului). Activ doar când butonul Gain nu e pe automat.\nPe automat, slider-ul arată gain-ul ales de program. Reglajul e separat de cel din modul SDR.",
         "tip_gain_val": "Gain manual, în dB. Activ doar când butonul Gain nu e apăsat (adică nu e pe automat).",
         "tip_bw_lock": "Filtru — clic: blochează filtrul pe valoarea recomandată\npentru banda curentă (apăsat, albastru); lista și valoarea devin inactive.\nNeapăsat: alegi tu lățimea, iar alegerea se ține minte pe fiecare bandă.",
         "tip_mute": "Volum — clic: oprește sau pornește sunetul (mute).\nButonul rămâne apăsat cât sunetul e oprit.",
@@ -3509,6 +3910,14 @@ I18N = {
             "opțională python3-scipy.\n"
             "Instalare: sudo apt install python3-scipy\n"
             "apoi repornește programul."
+        ),
+        "tip_stereo": (
+            "Starea semnalului FM recepționat:\n"
+            "Stereo = pilot de 19 kHz prezent, L și R diferite;\n"
+            "Mono = fără pilot, sau semnal prea slab\n"
+            "(treci automat pe mono ca să nu se audă șuierat);\n"
+            "Dual-Mono = emisie stereo cu același sunet\n"
+            "pe ambele canale."
         ),
         "tip_scan": "Scanează toată banda FM (87.5–108 MHz)\nși actualizează lista de posturi.",
         "tip_cancel": "Anulează scanarea FM aflată\nîn desfășurare.",
@@ -3617,6 +4026,9 @@ I18N = {
         "rec_saved": "Recording saved: {0}",
         "rec_error": "Recording error: {0}",
         "rds": "RDS",
+        "st_stereo": "Stereo",
+        "st_mono": "Mono",
+        "st_dual": "Dual-Mono",
         "rds_off": "RDS: off",
         "volume": "Volume",
         "vf": "Voice",
@@ -3748,7 +4160,8 @@ I18N = {
         "tip_start": "Start SDR reception and automatically\ndetach the DVB TV driver.",
         "tip_stop": "Stop SDR reception and return\nthe dongle to the TV driver.",
         "tip_add": "Manually add a new channel\nto the station list.",
-        "tip_gain": "Gain — click: turns automatic gain on / off.\nPressed (blue) = automatic; the list on the right is then inactive.\nNot pressed = you pick the manual gain, in dB.",
+        "tip_gain": "Gain — click: turns automatic gain on / off.\nPressed (blue) = automatic; the control on the right is then inactive.\nNot pressed = you pick the manual gain, in dB.\nFM radio and SDR mode each keep their own setting.\nIn FM radio, automatic mode searches for the gain with the least noise\nfor the current station and remembers it; two clicks on the button make it search again.",
+        "tip_gain_fm": "Manual gain for FM radio, in dB (tuner steps). Active only when the Gain button is not on automatic.\nOn automatic, the slider shows the gain chosen by the program. Separate from the SDR mode setting.",
         "tip_gain_val": "Manual gain, in dB. Active only when the Gain button is not pressed (i.e. not on automatic).",
         "tip_bw_lock": "Filter — click: locks the filter to the value recommended\nfor the current band (pressed, blue); the list and value become inactive.\nNot pressed: you choose the width, and your choice is remembered per band.",
         "tip_mute": "Volume — click: mutes or unmutes the audio.\nThe button stays pressed while muted.",
@@ -3776,6 +4189,14 @@ I18N = {
             "dependency python3-scipy is missing.\n"
             "Install: sudo apt install python3-scipy\n"
             "then restart the program."
+        ),
+        "tip_stereo": (
+            "State of the received FM signal:\n"
+            "Stereo = 19 kHz pilot present, L and R differ;\n"
+            "Mono = no pilot, or signal too weak\n"
+            "(it falls back to mono automatically to avoid hiss);\n"
+            "Dual-Mono = stereo broadcast carrying the same\n"
+            "sound on both channels."
         ),
         "tip_scan": "Scan the FM band (87.5–108 MHz)\nand update the station list.",
         "tip_cancel": "Cancel the currently running\nFM scan.",
@@ -3886,6 +4307,9 @@ I18N = {
         "rec_saved": "Registrazione salvata: {0}",
         "rec_error": "Errore di registrazione: {0}",
         "rds": "RDS",
+        "st_stereo": "Stereo",
+        "st_mono": "Mono",
+        "st_dual": "Dual-Mono",
         "rds_off": "RDS: disattivato",
         "volume": "Volume",
         "vf": "Voce",
@@ -4017,7 +4441,8 @@ I18N = {
         "tip_start": "Avvia la ricezione SDR e scollega\nautomaticamente il driver DVB TV.",
         "tip_stop": "Ferma la ricezione SDR e ricollega\nil dongle al driver TV.",
         "tip_add": "Aggiungi manualmente un nuovo canale\nalla lista.",
-        "tip_gain": "Gain — clic: attiva / disattiva il gain automatico.\nPremuto (blu) = automatico; l\'elenco a destra è allora inattivo.\nNon premuto = scegli tu il gain manuale, in dB.",
+        "tip_gain": "Gain — clic: attiva / disattiva il gain automatico.\nPremuto (blu) = automatico; il controllo a destra è allora inattivo.\nNon premuto = scegli tu il gain manuale, in dB.\nRadio FM e modalità SDR hanno ciascuna la propria impostazione.\nIn Radio FM, l\'automatico cerca da solo il gain con meno rumore\nper la stazione ascoltata e lo ricorda; due clic sul pulsante lo fanno cercare di nuovo.",
+        "tip_gain_fm": "Gain manuale per la Radio FM, in dB (passi del tuner). Attivo solo quando il pulsante Gain non è su automatico.\nIn automatico, lo slider mostra il gain scelto dal programma. Separato dall\'impostazione della modalità SDR.",
         "tip_gain_val": "Gain manuale, in dB. Attivo solo quando il pulsante Gain non è premuto (cioè non è su automatico).",
         "tip_bw_lock": "Filtro — clic: blocca il filtro sul valore consigliato\nper la banda corrente (premuto, blu); elenco e valore diventano inattivi.\nNon premuto: scegli tu la larghezza, e la scelta viene ricordata per banda.",
         "tip_mute": "Volume — clic: disattiva o riattiva l\'audio (muto).\nIl pulsante resta premuto mentre l\'audio è disattivato.",
@@ -4045,6 +4470,14 @@ I18N = {
             "dipendenza opzionale python3-scipy.\n"
             "Installa: sudo apt install python3-scipy\n"
             "poi riavvia il programma."
+        ),
+        "tip_stereo": (
+            "Stato del segnale FM ricevuto:\n"
+            "Stereo = pilota a 19 kHz presente, L e R diversi;\n"
+            "Mono = nessun pilota, o segnale troppo debole\n"
+            "(passa automaticamente a mono per evitare il fruscio);\n"
+            "Dual-Mono = trasmissione stereo con lo stesso\n"
+            "suono su entrambi i canali."
         ),
         "tip_scan": "Scansiona la banda FM (87.5–108 MHz)\ne aggiorna la lista stazioni.",
         "tip_cancel": "Annulla la scansione FM\nin corso.",
@@ -5106,8 +5539,10 @@ class App:
             "volume": self.vol_var.get(),
             "muted": bool(self.mute_var.get()),
             "rds_enabled": bool(self.rds_var.get()) and HAS_RDS_DEPS,
-            "gain": self._effective_gain(),
+            "gain": self._sdr_gain(),                   # modul SDR
             "gain_manual": self.gain_var.get(),
+            "fm_gain": self._fm_gain(),                 # Radio FM (separat de SDR)
+            "fm_gain_manual": f"{self._fm_gain_value():g}",
             "bw_locked": bool(self.bw_lock_var.get()),
             "thr": self._int_var(self.thr_var, 10),
             "thr_air": self._int_var(self.thr_air_var, 10),
@@ -5197,6 +5632,15 @@ class App:
         manual = str(c.get("gain_manual", g if g != "auto" else "30"))
         self.gain_var.set(manual if manual in GAIN_VALUES else "30")
         self.gain_auto_var.set(1 if g == "auto" else 0)
+        # Radio FM: reglaj propriu; dacă lipsește din configurare (versiune veche), pornește de la vechiul gain
+        fg = str(c.get("fm_gain", g))
+        fman = str(c.get("fm_gain_manual", fg if fg != "auto" else c.get("gain_manual", FM_GAIN_DEFAULT)))
+        try:
+            fv = float(fman)
+        except ValueError:
+            fv = FM_GAIN_DEFAULT
+        self.fm_gain_idx_var.set(float(min(range(len(GAIN_STEPS_FM)), key=lambda i: abs(GAIN_STEPS_FM[i] - fv))))
+        self.fm_gain_auto_var.set(1 if fg == "auto" else 0)
         self.bw_lock_var.set(1 if c.get("bw_locked", True) else 0)
         self.thr_var.set(c.get("thr", 10))
         for var, key in ((self.thr_air_var, "thr_air"), (self.thr_ham_var, "thr_ham")):
@@ -5626,6 +6070,15 @@ class App:
         self.gain_combo.pack(side="right")          # se oprește la mijlocul panoului
         self.gain_combo.bind("<<ComboboxSelected>>", lambda e: self._on_gain_selected())
         add_tip(self.gain_combo, "tip_gain_val")
+        # Radio FM: slider în loc de listă, la fel de lung ca slider-ul de volum (buton 7 | slider | valoare 5)
+        self.fm_gain_auto_var = tk.IntVar(value=1)
+        self.fm_gain_idx_var = tk.DoubleVar(value=float(GAIN_STEPS_FM.index(FM_GAIN_DEFAULT)))
+        self._fm_gain_sent = None
+        self.lbl_fm_gain = ttk.Label(self._gain_half, text="", width=5, anchor="e")
+        self.sc_fm_gain = ttk.Scale(self._gain_half, from_=0, to=len(GAIN_STEPS_FM) - 1, variable=self.fm_gain_idx_var,
+                                    command=lambda v: self._on_fm_gain_slider())
+        add_tip(self.sc_fm_gain, "tip_gain_fm")
+        self._bind_wheel(self.sc_fm_gain, 1, self._on_fm_gain_slider)
 
         self.ppm_var = tk.StringVar(value="0")
         ppm_spin = ttk.Spinbox(self._ppm_half, from_=-200, to=200, increment=1, width=4, textvariable=self.ppm_var,
@@ -5873,6 +6326,10 @@ class App:
         self.rds_btn.pack(side="left")
         self.i18n_widgets.append((self.rds_btn, "rds" if HAS_RDS_DEPS else "rds_na", None))
         add_tip(self.rds_btn, "tip_rds" if HAS_RDS_DEPS else "tip_rds_na")
+        # Stereo / Mono / Dual-Mono: în capătul din dreapta al rândului cu bifa RDS, același font ca bifa
+        self.lbl_stereo = ttk.Label(self.status_hdr, text="")
+        self.lbl_stereo.pack(side="right")
+        add_tip(self.lbl_stereo, "tip_stereo")
 
         self.lbl_hold_badge = ttk.Label(status_box, text="", font=("TkDefaultFont", 9, "bold"),
                                         anchor="center", justify="center")
@@ -6277,23 +6734,85 @@ class App:
         btn.configure(style="SqlAutoOn.TButton" if on else "TButton")
         btn.state(["pressed"] if on else ["!pressed"])
 
-    def _effective_gain(self):
+    # Reglajele de gain sunt separate: Radio FM (slider) și modul SDR (listă) își păstrează fiecare starea lor.
+    def _gain_ctx(self):
+        return "sdr" if self.air_ham_active else "fm"
+
+    def _fm_gain_value(self):
+        i = max(0, min(len(GAIN_STEPS_FM) - 1, int(round(float(self.fm_gain_idx_var.get())))))
+        return GAIN_STEPS_FM[i]
+
+    def _sdr_gain(self):
         return "auto" if self.gain_auto_var.get() else (self.gain_var.get() or "30")
 
+    def _fm_gain(self):
+        return "auto" if self.fm_gain_auto_var.get() else f"{self._fm_gain_value():g}"
+
+    def _effective_gain(self):
+        return self._sdr_gain() if self.air_ham_active else self._fm_gain()
+
+    def _push_gain(self):
+        """Trimite motorului gain-ul contextului curent (FM sau SDR)."""
+        self.eng.set_gain(self._effective_gain(), ctx=self._gain_ctx())
+
     def _toggle_gain_auto(self):
-        self.gain_auto_var.set(0 if self.gain_auto_var.get() else 1)
+        if self.air_ham_active:
+            self.gain_auto_var.set(0 if self.gain_auto_var.get() else 1)
+        else:
+            if self.fm_gain_auto_var.get():              # trecere pe manual: slider-ul pornește de la ce a ales automatul
+                g = self.eng.auto_gain_db
+                if g is not None:
+                    self.fm_gain_idx_var.set(float(min(range(len(GAIN_STEPS_FM)), key=lambda i: abs(GAIN_STEPS_FM[i] - g))))
+                self.fm_gain_auto_var.set(0)
+            else:
+                self.fm_gain_auto_var.set(1)
         self._apply_gain_ui()
-        self.eng.set_gain(self._effective_gain())
+        self._push_gain()
         self._save_cfg()
 
     def _on_gain_selected(self):
-        self.eng.set_gain(self._effective_gain())
+        self._push_gain()
         self._save_cfg()
 
+    def _on_fm_gain_slider(self):
+        i = int(round(float(self.fm_gain_idx_var.get())))
+        if abs(float(self.fm_gain_idx_var.get()) - i) > 1e-9:
+            self.fm_gain_idx_var.set(float(i))           # slider-ul sare din pas în pas
+        if self.fm_gain_auto_var.get():                  # în automat slider-ul doar arată alegerea făcută de program
+            return
+        self.lbl_fm_gain.config(text=f"{self._fm_gain_value():g}")
+        if i != self._fm_gain_sent:                      # trimis doar când se schimbă pasul, nu la fiecare mișcare
+            self._fm_gain_sent = i
+            self._push_gain()
+        self._schedule_save()
+
+    def _update_fm_gain_display(self):
+        """În Radio FM cu gain automat: slider-ul și valoarea arată gain-ul ales de program."""
+        if self.air_ham_active or not self.fm_gain_auto_var.get():
+            return
+        g = self.eng.auto_gain_db if self.eng.running else None
+        if g is None:
+            txt = "auto"
+        else:
+            i = min(range(len(GAIN_STEPS_FM)), key=lambda k: abs(GAIN_STEPS_FM[k] - g))
+            if int(round(float(self.fm_gain_idx_var.get()))) != i:
+                self.fm_gain_idx_var.set(float(i))
+            txt = f"{g:g}"
+        if self.lbl_fm_gain.cget("text") != txt:
+            self.lbl_fm_gain.config(text=txt)
+
     def _apply_gain_ui(self):
-        auto = bool(self.gain_auto_var.get())
+        if self.air_ham_active:
+            auto = bool(self.gain_auto_var.get())
+            self.gain_combo.state(["disabled"] if auto else ["!disabled"])      # în automat, lista manuală e inactivă
+        else:
+            auto = bool(self.fm_gain_auto_var.get())
+            self.sc_fm_gain.state(["disabled"] if auto else ["!disabled"])
+            if auto:
+                self._update_fm_gain_display()
+            else:
+                self.lbl_fm_gain.config(text=f"{self._fm_gain_value():g}")
         self._toggle_look(self.gain_btn, auto)
-        self.gain_combo.state(["disabled"] if auto else ["!disabled"])      # în automat, lista manuală e inactivă
 
     def _toggle_bw_lock(self):
         self.bw_lock_var.set(0 if self.bw_lock_var.get() else 1)
@@ -6882,6 +7401,9 @@ class App:
 
     def _set_air_ham_mode(self, active, retune=True):
         self.air_ham_active = active
+        self._sync_sdr_rows()                   # aranjarea rândului de gain (slider în FM, listă în SDR)
+        self._apply_gain_ui()                   # fiecare mod își are propriul gain
+        self._push_gain()
         self._apply_boost()
         self._apply_nr()
         self._apply_vf()
@@ -7596,13 +8118,20 @@ class App:
             self._ppm_half.grid_remove()
             # Radio FM: separatorul dispare, dar coloana lui își păstrează lățimea, ca jumătatea stângă (Gain)
             # să aibă exact aceeași mărime și poziție ca în modul Aviație / Radioamatori
-            self._sdr_row.columnconfigure(1, minsize=self._sdr_sep_w)
-            self._gain_half.grid_configure(columnspan=1)
-            self.gain_combo.pack_configure(side="right", fill="none", expand=False, padx=0)
+            # Gain în Radio FM: slider pe toată lățimea, ca rândul de volum (buton | slider | valoare)
+            self._sdr_row.columnconfigure(1, minsize=0)
+            self._gain_half.grid_configure(columnspan=3)
+            self.gain_combo.pack_forget()
+            self.gain_btn.pack_configure(side="left", padx=(0, 6))
+            self.lbl_fm_gain.pack(side="right", padx=(6, 0))
+            self.sc_fm_gain.pack(side="left", fill="x", expand=True)
         else:
             self._sdr_row.columnconfigure(1, minsize=0)
             self._gain_half.grid_configure(columnspan=1)
-            self.gain_combo.pack_configure(side="right", fill="none", expand=False, padx=0)
+            self.sc_fm_gain.pack_forget()
+            self.lbl_fm_gain.pack_forget()
+            self.gain_btn.pack_configure(side="left", padx=0)
+            self.gain_combo.pack(side="right", fill="none", expand=False, padx=0)
             self._sdr_sep.grid()
             self._ppm_half.grid()
             self.bw_row.pack(fill="x", pady=(0, RIGHT_GAP), after=self._sdr_row)
@@ -7967,6 +8496,13 @@ class App:
         if not has_focus and not self._ent_dirty:
             self.ent.delete(0, "end")
             self.ent.insert(0, fmt_main)
+
+        self._update_fm_gain_display()
+        st_txt = ""
+        if e.running and e.demod_mode == "fm" and e.audio_enabled and not self.air_ham_active:
+            st_txt = self._tr({"stereo": "st_stereo", "dual": "st_dual"}.get(e.stereo_state, "st_mono"))
+        if self.lbl_stereo.cget("text") != st_txt:
+            self.lbl_stereo.config(text=st_txt)
 
         known = self.stations.get(round(e.freq, 2), "")
         if e.running:
